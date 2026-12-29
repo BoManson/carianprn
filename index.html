@@ -416,6 +416,39 @@ function finishLoad(notes){
   refreshView();
 }
 
+// Downloads one page (of 20,000 rows) from the Apps Script. Each page has its own 90-second limit.
+async function fetchPage(url,page){
+  const u=new URL(url);
+  u.searchParams.set('page',page);
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),90000);
+  try{
+    const res=await fetch(u.toString(),{cache:'no-cache',signal:ctl.signal});
+    if(!res.ok) throw new Error(fill(T().err_http,{code:res.status}));
+    const text=(await res.text()).trim();
+    if(text[0]==='{'){
+      const d=JSON.parse(text);
+      if(d.error) throw new Error(String(d.error));
+      if(Array.isArray(d.rows)&&Array.isArray(d.headers)) return {paged:true,...d};
+    }
+    return {paged:false,rows:parseResponse(text)};     // older single-list format or CSV
+  }catch(err){
+    throw err.name==='AbortError'?new Error(T().err_timeout):err;
+  }finally{ clearTimeout(timer); }
+}
+
+// Asks for page 0, 1, 2... until every row has arrived, then turns each row back into a labelled object.
+async function fetchAllRows(url){
+  const first=await fetchPage(url,0);
+  if(!first.paged) return first.rows;
+  const headers=first.headers, all=[...first.rows], total=first.total;
+  for(let page=1; all.length<total && page<100; page++){
+    const p=await fetchPage(url,page);
+    if(!p.paged||!p.rows.length) break;
+    for(const r of p.rows) all.push(r);
+  }
+  return all.map(r=>{ const o={}; headers.forEach((h,i)=>{ o[h]=r[i]??''; }); return o; });
+}
+
 async function syncFromUrl(url,manual){
   const seq=++syncSeq, t=T();
   clearBanners(); setStatus('loading'); setTxt('last-sync-time',t.loading);
@@ -425,11 +458,8 @@ async function syncFromUrl(url,manual){
     const m=url.match(/\/d\/([a-zA-Z0-9-_]+)/);
     if(m) target=`https://docs.google.com/spreadsheets/d/${m[1]}/gviz/tq?tqx=out:csv`;
   }
-  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),90000);
   try{
-    const res=await fetch(target,{cache:'no-cache',signal:ctl.signal});
-    if(!res.ok) throw new Error(fill(T().err_http,{code:res.status}));
-    const rows=parseResponse(await res.text());
+    const rows=await fetchAllRows(target);
     if(seq!==syncSeq) return;
     const notes=await applyRows(rows,'sheet',manual);
     finishLoad(notes);
@@ -438,7 +468,6 @@ async function syncFromUrl(url,manual){
     if(seq!==syncSeq) return;
     reportFailure(err.name==='AbortError'?new Error(T().err_timeout):err);
   }finally{
-    clearTimeout(timer);
     if(seq===syncSeq){ saveSyncBtn.disabled=false; saveSyncBtn.textContent=T().sync_btn; }
   }
 }
